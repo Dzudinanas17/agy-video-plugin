@@ -18,6 +18,7 @@ Use the `agy-video-plugin` MCP tools to build and iterate on video edits live in
 | `apply_edit_plan` | Apply one or more atomic `EditOperation` steps (`add_clip`, `update_clip`, `delete_clip`, `split_clip`, `add_track`, `update_track`, `delete_track`, `set_canvas`, `rename_project`, `add_captions_batch`, `add_marker`, `delete_marker`, `apply_motion_preset`, `remove_silences`) with a clear `summary`. |
 | `split_clip` | Split a clip at an exact timeline timestamp (`atSec`) to trim dead air, insert B-roll, or cut on the beat. |
 | `detect_silences` | Detect dead-air silence ranges (`thresholdDb`, `minSilenceSec`) in an asset, clip, or WAV file. |
+| `detect_beats` | Estimate BPM and detect beat timestamps (`minBpm`, `maxBpm`, `addMarkers`, `markerEvery`) in an asset, clip, or WAV file for beat-synced cuts. |
 | `auto_jump_cut` | Automatically remove dead-air silences from a clip (`padSec`, `ripple: true`) with undo support. |
 | `undo_edit` | Revert the most recent timeline revision if the user wants to roll back an experiment. |
 | `list_transcription_models` | Check OS transcription capabilities (macOS Apple Core AI Cohere, Windows ML ONNX DirectML GPU/NPU, cross-platform Local Whisper GGML, Native OS Speech, OpenAI Whisper) and installed local models. |
@@ -56,3 +57,4 @@ Use the `agy-video-plugin` MCP tools to build and iterate on video edits live in
 - **Motion presets**: `"ken-burns-in"`, `"ken-burns-out"`, `"pan-left"`, `"pan-right"`, `"punch-in"`, `"fade-reveal"`
 - **PiP Masks & Blend Modes**: Masks `"none"`, `"rounded"`, `"circle"`, `"split-v"`, `"split-h"`; Blends `"source-over"`, `"screen"`, `"multiply"`, `"overlay"`, `"lighten"`, `"darken"`; optional `chromaKey` (`color`, `similarity`, `smoothness`) and `duckUnderSpeech: true`
 - **Generators**: `"gradient"`, `"solid"`, `"title-card"`, `"bars"`, `"beat"`
+- **Motion Graphics Pack**: See [references/motion-graphics-pack.md](references/motion-graphics-pack.md) for curated film style pairings, shot/pacing recipes, beat-cut workflows, and optional external GPU upgrades.

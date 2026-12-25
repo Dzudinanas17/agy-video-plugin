@@ -189,6 +189,13 @@ export interface SilenceRange {
   avgDb: number;
 }
 
+export interface BeatDetectionResult {
+  bpm: number;
+  confidence: number;
+  beats: number[];
+  durationSec: number;
+}
+
 export interface TextOverlay {
   text: string;
   preset: CaptionStylePreset;

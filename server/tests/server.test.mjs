@@ -550,6 +550,68 @@ describe("server/src/audioAnalysis pure-Node silence detection", () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("detects ~120 BPM beat onsets from PCM and WAV files", async () => {
+    const sampleRate = 16000;
+    const durationSec = 5;
+    const totalSamples = sampleRate * durationSec;
+    const samples = new Float32Array(totalSamples);
+    // Synthesize sharp percussive clicks every 0.5s (120 BPM)
+    for (let beatIdx = 0; beatIdx < 10; beatIdx += 1) {
+      const start = Math.round(beatIdx * 0.5 * sampleRate);
+      for (let i = 0; i < 640 && start + i < totalSamples; i += 1) {
+        const env = Math.exp(-i / 140);
+        samples[start + i] = env * Math.sin((2 * Math.PI * 180 * i) / sampleRate);
+      }
+    }
+
+    const pcmResult = audioAnalysisMod.detectBeatsFromPcm(samples, sampleRate, {
+      minBpm: 80,
+      maxBpm: 160,
+    });
+    assert.ok(
+      pcmResult.bpm >= 115 && pcmResult.bpm <= 125,
+      `Expected ~120 BPM, got ${pcmResult.bpm}`,
+    );
+    assert.ok(
+      pcmResult.beats.length >= 8 && pcmResult.beats.length <= 11,
+      `Expected ~10 beats, got ${pcmResult.beats.length}`,
+    );
+    assert.ok(pcmResult.confidence > 0.3, `Expected confidence > 0.3, got ${pcmResult.confidence}`);
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-beat-"));
+    try {
+      const dataBytes = totalSamples * 2;
+      const wav = Buffer.alloc(44 + dataBytes);
+      wav.write("RIFF", 0, "ascii");
+      wav.writeUInt32LE(36 + dataBytes, 4);
+      wav.write("WAVE", 8, "ascii");
+      wav.write("fmt ", 12, "ascii");
+      wav.writeUInt32LE(16, 16);
+      wav.writeUInt16LE(1, 20);
+      wav.writeUInt16LE(1, 22);
+      wav.writeUInt32LE(sampleRate, 24);
+      wav.writeUInt32LE(sampleRate * 2, 28);
+      wav.writeUInt16LE(2, 32);
+      wav.writeUInt16LE(16, 34);
+      wav.write("data", 36, "ascii");
+      wav.writeUInt32LE(dataBytes, 40);
+      for (let i = 0; i < totalSamples; i += 1) {
+        wav.writeInt16LE(Math.round(Math.max(-1, Math.min(1, samples[i])) * 32767), 44 + i * 2);
+      }
+      const wavPath = path.join(tmpDir, "click-120bpm.wav");
+      await fs.writeFile(wavPath, wav);
+
+      const fileResult = await audioAnalysisMod.detectBeatsInWavFile(wavPath, {
+        minBpm: 80,
+        maxBpm: 160,
+      });
+      assert.equal(fileResult.bpm, pcmResult.bpm);
+      assert.equal(fileResult.beats.length, pcmResult.beats.length);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("server/src/mediaProxy container compatibility inspection & proxy manager", () => {
@@ -1142,11 +1204,12 @@ describe("scripts/server.mjs stdio MCP integration", () => {
 
       const listed = await client.listTools();
       const names = new Set(listed.tools.map((t) => t.name));
-      assert.equal(names.size, 45, `Expected 45 MCP tools, got ${names.size}`);
+      assert.equal(names.size, 46, `Expected 46 MCP tools, got ${names.size}`);
 
       for (const expected of [
         "open_editor",
         "detect_silences",
+        "detect_beats",
         "auto_jump_cut",
         "list_transcription_models",
         "download_transcription_model",

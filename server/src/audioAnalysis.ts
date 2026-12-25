@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { roundSec } from "../../shared/timeline.js";
-import type { SilenceRange } from "../../shared/types.js";
+import type { BeatDetectionResult, SilenceRange } from "../../shared/types.js";
 
 const MAX_WAV_WAVEFORM_BYTES = 64 * 1024 * 1024; // 64 MiB safety cap for in-memory PCM peak extraction.
 
@@ -322,6 +322,184 @@ export async function detectSilencesInWavFile(
     const wavBuf = await readFile(wavPath);
     const { samples, sampleRate } = decodeWavPcmToMonoFloat32(wavBuf);
     return detectSilencesFromPcm(samples, sampleRate, opts);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+export interface BeatDetectionOptions {
+  /** Minimum tempo to consider in BPM (default 60). */
+  minBpm?: number;
+  /** Maximum tempo to consider in BPM (default 180). */
+  maxBpm?: number;
+  /** RMS novelty hop/window length in milliseconds (default 20ms). */
+  windowMs?: number;
+  /** Adaptive peak-picking threshold multiplier in std devs above local mean (default 1.35). */
+  sensitivity?: number;
+}
+
+/**
+ * Pure, zero-dependency RMS-onset beat & BPM detector over normalized mono PCM samples `[-1, 1]`.
+ * Inspired by librosa onset strength / autocorrelation tempo estimation, running natively in Node.
+ */
+export function detectBeatsFromPcm(
+  samples: Float32Array,
+  sampleRate: number,
+  opts?: BeatDetectionOptions,
+): BeatDetectionResult {
+  if (!samples.length || !Number.isFinite(sampleRate) || sampleRate <= 0) {
+    return { bpm: 0, confidence: 0, beats: [], durationSec: 0 };
+  }
+
+  const durationSec = roundSec(samples.length / sampleRate);
+  const minBpm =
+    typeof opts?.minBpm === "number" && Number.isFinite(opts.minBpm)
+      ? Math.max(40, Math.min(200, opts.minBpm))
+      : 60;
+  const maxBpm =
+    typeof opts?.maxBpm === "number" && Number.isFinite(opts.maxBpm)
+      ? Math.max(minBpm + 10, Math.min(240, opts.maxBpm))
+      : 180;
+  const windowMs =
+    typeof opts?.windowMs === "number" && Number.isFinite(opts.windowMs)
+      ? Math.max(10, Math.min(50, opts.windowMs))
+      : 20;
+  const sensitivity =
+    typeof opts?.sensitivity === "number" && Number.isFinite(opts.sensitivity)
+      ? Math.max(0.5, Math.min(4, opts.sensitivity))
+      : 1.35;
+
+  const hopSamples = Math.max(1, Math.round((sampleRate * windowMs) / 1000));
+  const frameCount = Math.floor(samples.length / hopSamples);
+  if (frameCount < 8) {
+    return { bpm: 0, confidence: 0, beats: [], durationSec };
+  }
+
+  // 1. Short-window RMS energy envelope
+  const energy = new Float32Array(frameCount);
+  for (let f = 0; f < frameCount; f += 1) {
+    const start = f * hopSamples;
+    const end = Math.min(samples.length, start + hopSamples);
+    let sumSq = 0;
+    for (let i = start; i < end; i += 1) {
+      const s = samples[i];
+      sumSq += s * s;
+    }
+    energy[f] = Math.sqrt(sumSq / Math.max(1, end - start));
+  }
+
+  // 2. Half-wave rectified energy novelty curve
+  const novelty = new Float32Array(frameCount);
+  let maxNovelty = 0;
+  for (let f = 1; f < frameCount; f += 1) {
+    const diff = energy[f] - energy[f - 1];
+    if (diff > 0) {
+      novelty[f] = diff;
+      if (diff > maxNovelty) maxNovelty = diff;
+    }
+  }
+  if (maxNovelty < 1e-4) {
+    return { bpm: 0, confidence: 0, beats: [], durationSec };
+  }
+  for (let f = 0; f < frameCount; f += 1) {
+    novelty[f] /= maxNovelty;
+  }
+
+  // 3. Adaptive local-mean peak picking with refractory period tied to maxBpm
+  const hopSec = hopSamples / sampleRate;
+  const minIntervalFrames = Math.max(1, Math.floor(60 / maxBpm / hopSec));
+  const radius = Math.max(4, Math.round(0.4 / hopSec));
+  const beats: number[] = [];
+  let lastBeatFrame = -minIntervalFrames - 1;
+
+  for (let f = 1; f < frameCount - 1; f += 1) {
+    const val = novelty[f];
+    if (val < 0.15 || val < novelty[f - 1] || val < novelty[f + 1]) {
+      continue;
+    }
+    if (f - lastBeatFrame < minIntervalFrames) {
+      continue;
+    }
+
+    const winStart = Math.max(0, f - radius);
+    const winEnd = Math.min(frameCount, f + radius + 1);
+    const winLen = winEnd - winStart;
+    let mean = 0;
+    for (let j = winStart; j < winEnd; j += 1) mean += novelty[j];
+    mean /= winLen;
+    let varSum = 0;
+    for (let j = winStart; j < winEnd; j += 1) {
+      const d = novelty[j] - mean;
+      varSum += d * d;
+    }
+    const std = Math.sqrt(varSum / winLen);
+    if (val >= mean + sensitivity * std) {
+      beats.push(roundSec(f * hopSec));
+      lastBeatFrame = f;
+    }
+  }
+
+  // 4. Autocorrelation BPM estimation across [minBpm, maxBpm]
+  const minLag = Math.max(2, Math.floor(60 / maxBpm / hopSec));
+  const maxLag = Math.min(frameCount - 2, Math.ceil(60 / minBpm / hopSec));
+  let bestLag = 0;
+  let bestScore = 0;
+  let totalScore = 0;
+  let lagCount = 0;
+
+  for (let lag = minLag; lag <= maxLag; lag += 1) {
+    let score = 0;
+    const count = frameCount - lag;
+    for (let i = 0; i < count; i += 1) {
+      score += novelty[i] * novelty[i + lag];
+    }
+    score /= count;
+    totalScore += score;
+    lagCount += 1;
+    if (score > bestScore) {
+      bestScore = score;
+      bestLag = lag;
+    }
+  }
+
+  const bpm = bestLag > 0 ? Math.round((60 / (bestLag * hopSec)) * 10) / 10 : 0;
+  const meanScore = lagCount > 0 ? totalScore / lagCount : 0;
+  const confidence =
+    bestScore > 0 && meanScore > 0
+      ? Math.round(Math.min(1, Math.max(0, (bestScore / meanScore - 1) / 4)) * 100) / 100
+      : 0;
+
+  return { bpm, confidence, beats, durationSec };
+}
+
+/**
+ * Pure-Node WAV beat detector with optional `ffmpeg` fallback for MP4/MOV/MP3/M4A.
+ */
+export async function detectBeatsInWavFile(
+  filePath: string,
+  opts?: BeatDetectionOptions & { ffmpegAvailable?: boolean },
+): Promise<BeatDetectionResult> {
+  const resolved = path.resolve(filePath);
+  const raw = await readFile(resolved);
+
+  if (isWavBuffer(raw)) {
+    const { samples, sampleRate } = decodeWavPcmToMonoFloat32(raw);
+    return detectBeatsFromPcm(samples, sampleRate, opts);
+  }
+
+  if (!opts?.ffmpegAvailable) {
+    throw new Error(
+      "Server-side beat detection supports PCM/Float32 WAV files directly without ffmpeg. Install ffmpeg or provide a WAV file for MP4/MOV/MP3 audio.",
+    );
+  }
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "agy-beats-"));
+  try {
+    const wavPath = path.join(tmpDir, "audio.wav");
+    await convertFileToTempWav(resolved, wavPath);
+    const wavBuf = await readFile(wavPath);
+    const { samples, sampleRate } = decodeWavPcmToMonoFloat32(wavBuf);
+    return detectBeatsFromPcm(samples, sampleRate, opts);
   } finally {
     await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }

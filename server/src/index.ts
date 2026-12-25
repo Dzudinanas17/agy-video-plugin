@@ -30,7 +30,10 @@ import type {
   VideoProject,
   WhisperModelId,
 } from "../../shared/types.js";
-import { detectSilencesInWavFile } from "./audioAnalysis.js";
+import {
+  detectBeatsInWavFile,
+  detectSilencesInWavFile,
+} from "./audioAnalysis.js";
 import { startMediaHttpServer } from "./mediaHttp.js";
 import { ModelManager, type ManagedRuntimeName } from "./modelManager.js";
 import { ProjectStore } from "./projectStore.js";
@@ -1986,6 +1989,131 @@ async function main(): Promise<void> {
             count: silences.length,
             totalSilenceSec,
             silences,
+          } as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        return toolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "detect_beats",
+    {
+      title: "Detect Audio Beats & BPM",
+      description:
+        "Estimate BPM and detect beat onset timestamps in a project audio/video asset, clip, or local WAV file using zero-dependency PCM analysis. Optionally adds beat markers to the timeline for beat-synced cuts.",
+      inputSchema: z.object({
+        projectId: z
+          .string()
+          .optional()
+          .describe("Target project ID (defaults to active project)."),
+        assetId: z.string().optional().describe("Project media asset ID."),
+        clipId: z.string().optional().describe("Timeline clip ID."),
+        filePath: z
+          .string()
+          .optional()
+          .describe("Optional local audio/video file path."),
+        minBpm: z
+          .number()
+          .min(40)
+          .max(200)
+          .optional()
+          .describe("Minimum BPM to search (default 60)."),
+        maxBpm: z
+          .number()
+          .min(50)
+          .max(240)
+          .optional()
+          .describe("Maximum BPM to search (default 180)."),
+        sensitivity: z
+          .number()
+          .min(0.5)
+          .max(4)
+          .optional()
+          .describe("Peak-picking threshold in std devs above local mean (default 1.35)."),
+        addMarkers: z
+          .boolean()
+          .optional()
+          .describe("When true, add timeline markers at detected beat positions."),
+        markerEvery: z
+          .number()
+          .int()
+          .min(1)
+          .max(16)
+          .optional()
+          .describe("Place a marker every Nth beat when addMarkers is true (default 1)."),
+        markerColor: z
+          .string()
+          .optional()
+          .describe("Hex color for added beat markers (default #38bdf8)."),
+      }),
+    },
+    async (args) => {
+      try {
+        const target = await resolveTargetProject(args.projectId);
+        const { clip, asset, filePath } = resolveAudioSourceForSilence(
+          target,
+          args,
+        );
+        const result = await detectBeatsInWavFile(filePath, {
+          minBpm: args.minBpm,
+          maxBpm: args.maxBpm,
+          sensitivity: args.sensitivity,
+          ffmpegAvailable: store.ffmpegAvailable,
+        });
+
+        let markersAdded = 0;
+        let updatedProject = target;
+        if (args.addMarkers && result.beats.length > 0) {
+          const step = args.markerEvery ?? 1;
+          const color = args.markerColor ?? "#38bdf8";
+          const clipOffset = clip ? clip.startSec - clip.sourceStartSec : 0;
+          const ops: EditOperation[] = [];
+          for (let i = 0; i < result.beats.length; i += step) {
+            const timelineSec = roundSec(result.beats[i] + clipOffset);
+            if (timelineSec < 0) continue;
+            if (clip && timelineSec > clip.startSec + clip.durationSec) continue;
+            ops.push({
+              op: "add_marker",
+              marker: {
+                timeSec: timelineSec,
+                label: `Beat ${i + 1}`,
+                color,
+              },
+            });
+          }
+          if (ops.length > 0) {
+            const applied = await store.applyOperations(
+              target.id,
+              ops,
+              "agent",
+              `Add ${ops.length} beat marker(s) (${result.bpm} BPM)`,
+            );
+            updatedProject = applied.project;
+            markersAdded = ops.length;
+          }
+        }
+
+        const sourceName = asset?.name ?? path.basename(filePath);
+        const summaryText =
+          result.beats.length === 0
+            ? `No clear beats detected in "${sourceName}" (estimated BPM: ${result.bpm}).`
+            : `Detected ${result.beats.length} beat(s) at ~${result.bpm} BPM (confidence ${Math.round(result.confidence * 100)}%) in "${sourceName}"` +
+              (markersAdded > 0 ? ` and added ${markersAdded} marker(s) to the timeline.` : ".");
+
+        return {
+          content: [{ type: "text", text: summaryText }],
+          structuredContent: {
+            projectId: updatedProject.id,
+            ...(asset ? { assetId: asset.id } : {}),
+            ...(clip ? { clipId: clip.id } : {}),
+            bpm: result.bpm,
+            confidence: result.confidence,
+            durationSec: result.durationSec,
+            beatCount: result.beats.length,
+            beats: result.beats,
+            markersAdded,
           } as unknown as Record<string, unknown>,
         };
       } catch (err) {
